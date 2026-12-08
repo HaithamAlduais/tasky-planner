@@ -1,0 +1,37 @@
+name: Publish Tasky only
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type PUBLISH TASKY
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: tasky-planner-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'HaithamAlduais/tasky-planner' && github.ref == 'refs/heads/main' && inputs.confirm == 'PUBLISH TASKY'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test without credentials
+        run: node --test *.test.mjs
+      - name: Deploy only tasky-planner with live writes disabled
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.TASKY_CLOUDFLARE_EDITOR }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.TASKY_CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: false
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" && test -n "$CLOUDFLARE_ACCOUNT_ID"
+          test "$(grep -xc 'name = "tasky-planner"' wrangler.toml)" = 1
+          test "$(grep -xc 'LIVE_WRITES = "0"' wrangler.toml)" = 1
+          npx --yes wrangler@4.172.0 deploy --config wrangler.toml
