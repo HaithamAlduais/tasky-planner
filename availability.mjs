@@ -1,4 +1,4 @@
-// Notion-only scheduling guard. Only explicitly confirmed and bounded work slots open time.
+// Notion-only scheduling guard. Work opens only after a verified same-day morning completion.
 const MIN=60000, DAY=1440*MIN, SHIFT=3*60*MIN;
 const dayAt=t=>new Date(t+SHIFT).toISOString().slice(0,10);
 const midnight=d=>Date.parse(d+'T00:00:00+03:00');
@@ -18,52 +18,51 @@ function dateSpan(r){
 function dayAtIfValid(t){return Number.isFinite(t)?midnight(dayAt(t))+DAY:NaN;}
 const oneIs=(r,id)=>Array.isArray(r.periodIds)&&r.periodIds.length===1&&r.periodIds[0]===id;
 
-export function availabilityFromNotion({calendarRows,anchors,now,checkedAt=now,days=7}){
+export function availabilityFromNotion({calendarRows,anchors,now,checkedAt=now}){
   const t=Date.parse(now), stamp=Date.parse(checkedAt);
   if(!Number.isFinite(t)||!Number.isFinite(stamp)||stamp>t||t-stamp>10*MIN||
-     !Array.isArray(calendarRows)||!Number.isInteger(days)||days<1||days>7) return undefined;
-  const anchorIds=['fajr','dhuhr','asr','maghrib'].map(k=>anchors?.[k]);
-  if(anchorIds.some(x=>typeof x!=='string'||!x)||new Set(anchorIds).size!==4)return undefined;
-  const from=dayAt(t), first=midnight(from), limit=first+days*DAY, rows=[], opens=[];
+     !Array.isArray(calendarRows))return undefined;
+  const prayerKeys=['fajr','dhuhr','asr','maghrib'];
+  const keys=[...prayerKeys,'morning','work'];
+  const anchorIds=keys.map(k=>anchors?.[k]);
+  if(anchorIds.some(x=>typeof x!=='string'||!x)||new Set(anchorIds).size!==keys.length)return undefined;
+  const from=dayAt(t), first=midnight(from), limit=first+DAY, rows=[], completed=[];
+  // Thursday is protected for family even if the morning is marked complete.
+  if(new Date(from+'T12:00:00Z').getUTCDay()===4)return undefined;
   const seen=new Set();
   for(const r of calendarRows){
     if(!r||!r.id||seen.has(r.id))return undefined;
     seen.add(r.id);
+    const morning=r.kind==='عادة'&&oneIs(r,anchors.morning);
+    if(morning&&r.status==='منتهي'){
+      const {start,end,precise}=dateSpan(r);
+      if(!precise||!Number.isFinite(start)||!Number.isFinite(end)||start>=end)return undefined;
+      if(start>=first&&start<limit){
+        if(end>t||end>=limit)return undefined;
+        completed.push({start,end});
+      }
+      continue;
+    }
     if(isIgnored(r))continue;
-    if(r.kind==='نافذة عمل'&&r.status!=='معتمد')continue;
-    if(!ordinary.has(r.kind)&&r.kind!=='نافذة عمل')return undefined;
+    if(!ordinary.has(r.kind))return undefined;
     const {start,end,precise}=dateSpan(r);
     if(!Number.isFinite(start)||!Number.isFinite(end)||start>=end)return undefined;
     if(end<=first||start>=limit)continue;
-    if(r.kind==='نافذة عمل'){
-      if(!precise||dayAt(start)!==dayAt(end-1)||r.periodIds?.length!==1||!r.periodIds[0])return undefined;
-      opens.push({...r,start,end,precise});
-    } else rows.push({...r,start,end,precise});
+    // An unfinished morning row is never proof of completion. If an existing row is still open,
+    // its time remains busy; one missing end conservatively blocks the rest of its day.
+    rows.push({...r,start,end,precise});
   }
-  const result=[];
-  for(let i=0;i<days;i++){
-    const start=first+i*DAY,end=start+DAY,date=dayAt(start);
-    if(new Date(date+'T12:00:00Z').getUTCDay()===4){
-      result.push({date,confirmed:true,windows:[],busy:[{start:0,end:1440}]});
-      continue;
-    }
-    const today=rows.filter(r=>hit(start,end,r));
-    const slots=opens.filter(r=>hit(start,end,r));
-    // Missing windows or timed prayers close the rest of the preview rather than authorizing blank time.
-    if(slots.length===0) break;
-    const prayer=anchorIds.map(id=>today.filter(r=>r.kind==='وقت محمي'&&r.status==='معتمد'&&
-      r.precise&&r.start>=start&&r.end<=end&&oneIs(r,id)));
-    if(prayer.some(rs=>rs.length!==1))break;
-    const [fajr,dhuhr,asr,maghrib]=prayer.map(rs=>rs[0]);
-    if(fajr.end>dhuhr.start||dhuhr.end>asr.start||asr.end>maghrib.start)break;
-    const busy=today.map(r=>({start:Math.max(0,Math.floor((r.start-start)/MIN)),
-      end:Math.min(1440,Math.ceil((r.end-start)/MIN))}));
-    const windows=slots.map(r=>({periodId:r.periodIds[0],
-      start:Math.ceil((Math.max(r.start,fajr.end)-start)/MIN),
-      end:Math.floor((Math.min(r.end,maghrib.start)-start)/MIN)})).filter(w=>w.end>w.start);
-    if(windows.length===0) break;
-    result.push({date,confirmed:true,windows,busy});
-  }
-  if(!result.some(x=>x.windows.length)) return undefined;
-  return {from,checkedAt,busyComplete:true,days:result};
+  if(completed.length!==1)return undefined;
+  const prayer=prayerKeys.map(k=>rows.filter(r=>r.kind==='وقت محمي'&&r.status==='معتمد'&&
+    r.precise&&r.start>=first&&r.end<=limit&&oneIs(r,anchors[k])));
+  if(prayer.some(rs=>rs.length!==1))return undefined;
+  const [fajr,dhuhr,asr,maghrib]=prayer.map(rs=>rs[0]);
+  if(fajr.end>dhuhr.start||dhuhr.end>asr.start||asr.end>maghrib.start)return undefined;
+  const start=Math.ceil((Math.max(t,completed[0].end,fajr.end)-first)/MIN),
+    end=Math.floor((maghrib.start-first)/MIN);
+  if(end<=start)return undefined;
+  const busy=rows.filter(r=>hit(first,limit,r)).map(r=>({start:Math.max(0,Math.floor((r.start-first)/MIN)),
+    end:Math.min(1440,Math.ceil((r.end-first)/MIN))}));
+  return {from,checkedAt,busyComplete:true,days:[{date:from,confirmed:true,
+    windows:[{periodId:anchors.work,start,end}],busy}]};
 }
