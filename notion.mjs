@@ -16,6 +16,7 @@ const timed = v => typeof v==='string' && /T/.test(v) && Number.isFinite(Date.pa
 
 export function reader(token, ids, fetcher=fetch) {
   const allowedReader = new Set([ids.queue,ids.goals,ids.milestones,ids.periods]);
+  if (idPattern.test(ids.calendar) && ids.calendar!==ids.proposals) allowedReader.add(ids.calendar);
   const api = apiFor(token,fetcher);
   async function get(source) {
     if (!allowedReader.has(source)) throw new Error('source not allowed');
@@ -23,6 +24,13 @@ export function reader(token, ids, fetcher=fetch) {
   }
   return Object.freeze({
     get,
+    async calendarRows(){
+      if(!ids.calendar || !allowedReader.has(ids.calendar) || ids.calendar===ids.proposals) throw new Error('calendar is not configured');
+      const rows=await get(ids.calendar);
+      return rows.map(r=>({id:r.id,status:choice(r.properties,'الحالة'),kind:choice(r.properties,'النوع'),
+        start:r.properties?.['الوقت']?.date?.start,end:r.properties?.['الوقت']?.date?.end,
+        periodIds:rel(r.properties,'الكتلة')}));
+    },
     async snapshot() {
       // Serial to respect per-integration rate limits. Raw records stay in memory.
       const queue=await get(ids.queue), goals=await get(ids.goals),

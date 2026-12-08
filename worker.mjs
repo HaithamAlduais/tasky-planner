@@ -2,19 +2,22 @@ import { DurableObject } from 'cloudflare:workers';
 import { acceptNotice } from './intake.mjs';
 import { reader,proposalStore } from './notion.mjs';
 import { reconcileLive } from './runner.mjs';
+import { availabilityFromNotion } from './availability.mjs';
 const tenant='tasky-single-tenant-v1';
 const acceptTypes=['POST'];
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 function notionScope(env) {
   let scope;
   try { scope=JSON.parse(env.NOTION_SCOPE_JSON); } catch { return; }
-  const {queue,goals,milestones,periods,proposals,readerDatabases}=scope??{};
-  const ids=[queue,goals,milestones,periods,proposals];
+  const {queue,goals,milestones,periods,proposals,calendar,readerDatabases,anchors}=scope??{};
+  const ids=[queue,goals,milestones,periods,proposals,calendar];
+  const anchorIds=['fajr','dhuhr','asr','maghrib'].map(k=>anchors?.[k]);
+  if(anchorIds.some(x=>typeof x!=='string'||!uuid.test(x))||new Set(anchorIds).size!==4)return;
   if(!ids.every(x=>typeof x==='string'&&uuid.test(x))||new Set(ids).size!==5||
-    !Array.isArray(readerDatabases)||readerDatabases.length!==4||
+    !Array.isArray(readerDatabases)||readerDatabases.length!==5||
     !readerDatabases.every(x=>typeof x==='string'&&uuid.test(x))||
-    new Set([...ids,...readerDatabases]).size!==9) return;
-  return {queue,goals,milestones,periods,proposals,readerDatabases};
+    new Set([...ids,...readerDatabases]).size!==11) return;
+  return {queue,goals,milestones,periods,proposals,calendar,readerDatabases,anchors};
 }
 const maxBody=128*1024;
 const generic=(status)=>new Response(null,{status,headers:{'Cache-Control':'no-store'}});
@@ -75,7 +78,7 @@ export class TaskyState extends DurableObject {
     const result=await acceptNotice({
       bytes,signature:request.headers.get('x-notion-signature'),
       config:{workspace:e.NOTION_WORKSPACE_ID,integration:e.NOTION_READER_ID,subscription:e.NOTION_SUBSCRIPTION_ID,
-        signingSecret:e.NOTION_SIGNING_SECRET,sources:[scope.queue,scope.goals,scope.milestones,scope.periods,...scope.readerDatabases]},
+        signingSecret:e.NOTION_SIGNING_SECRET,sources:[scope.queue,scope.goals,scope.milestones,scope.periods,scope.calendar,...scope.readerDatabases]},
       recordAndQueue:async({id,expiresAt})=>{
         const added=this.ctx.storage.transactionSync(()=>{
           this.sql.exec('DELETE FROM event WHERE expires < ?',Date.now());
@@ -99,16 +102,19 @@ export class TaskyState extends DurableObject {
     const e=this.env;
     try{
       const scope=notionScope(e);
-      if(!scope||e.LIVE_WRITES!=='1'||!e.NOTION_READER_TOKEN||!e.NOTION_PROPOSAL_TOKEN||!e.AVAILABILITY) return;
+      if(!scope||e.LIVE_WRITES!=='1'||!e.NOTION_READER_TOKEN||!e.NOTION_PROPOSAL_TOKEN||e.CALENDAR_MODE!=='notion') return;
       if(this.sequence().done===target)return;
+      const notion=reader(e.NOTION_READER_TOKEN,scope);
+      // Finish the strictly scoped paginated read before stamping the observation. The runner
+      // compares the observed times to the same time used for preview and never guesses free time.
+      const calendarRows=await notion.calendarRows();
+      const checkedAt=new Date().toISOString();
+      const observation=availabilityFromNotion({calendarRows,anchors:scope.anchors,now:checkedAt});
+      if(!observation)return;
       const result=await reconcileLive({
-        reader:reader(e.NOTION_READER_TOKEN,scope),writer:proposalStore(e.NOTION_PROPOSAL_TOKEN,scope),
-        isCurrent:()=>this.sequence().requested===target,
-        observe:async()=>{
-          const r=await e.AVAILABILITY.fetch('https://tasky.internal/availability');
-          if(!r.ok)throw new Error('availability unavailable');
-          return r.json();
-        }
+        reader:notion,writer:proposalStore(e.NOTION_PROPOSAL_TOKEN,scope),now:checkedAt,
+        isCurrent:()=>this.sequence().requested===target&&Date.now()-Date.parse(checkedAt)<=600_000,
+        observe:async()=>observation
       });
       // Do not store titles, calendar details, or secrets in logs. Held runs are rechecked on cron.
       if(result.state==='reconciled'&&this.sequence().requested===target)
