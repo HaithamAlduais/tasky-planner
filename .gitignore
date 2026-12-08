@@ -1,0 +1,12 @@
+node_modules/
+.wrangler/
+out/
+.npm-cache/
+.local-config/
+.local-home/
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+*.pem
+*.key

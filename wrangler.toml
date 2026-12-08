@@ -1,0 +1,23 @@
+name = "tasky-planner"
+main = "worker.mjs"
+compatibility_date = "2026-12-08"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[vars]
+LIVE_WRITES = "0"
+
+[observability]
+enabled = false
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[[durable_objects.bindings]]
+name = "TASKY"
+class_name = "TaskyState"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TaskyState"]
